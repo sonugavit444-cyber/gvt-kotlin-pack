@@ -10,7 +10,7 @@ jobs:
   build-dex:
     runs-on: ubuntu-latest
     steps:
-      - name: Download Kotlin 1.9.24 Compiler + Runtime Deps
+      - name: Download Kotlin 1.9.24 Compiler + Runtime Deps + Javassist
         run: |
           mkdir -p work/jars work/merged work/res
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.24/kotlin-compiler-embeddable-1.9.24.jar" -o work/jars/01_kotlinc.jar
@@ -20,13 +20,50 @@ jobs:
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar" -o work/jars/05_trove4j.jar
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar" -o work/jars/06_annotations.jar
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.5.0/kotlinx-coroutines-core-jvm-1.5.0.jar" -o work/jars/07_coroutines.jar
+          curl -fL "https://repo1.maven.org/maven2/org/javassist/javassist/3.30.2-GA/javassist-3.30.2-GA.jar" -o work/javassist.jar
 
-      - name: Merge & Convert to Android Multi-DEX (D8)
+      - name: Unpack, Patch CLICompiler.doMainNoExit & Convert to Multi-DEX (D8)
         run: |
           for j in work/jars/*.jar; do
             unzip -q -n "$j" "*.class" -d work/merged || true
           done
           rm -rf work/merged/META-INF work/merged/module-info.class
+
+          cat << 'EOF' > work/PatchCli.java
+          import javassist.*;
+
+          public class PatchCli {
+              public static void main(String[] args) throws Exception {
+                  ClassPool pool = ClassPool.getDefault();
+                  pool.insertClassPath("work/merged");
+                  CtClass cli = pool.get("org.jetbrains.kotlin.cli.common.CLICompiler");
+                  CtClass strArr = pool.get("java.lang.String[]");
+
+                  try {
+                      CtMethod old = cli.getDeclaredMethod("doMainNoExit", new CtClass[]{cli, strArr});
+                      cli.removeMethod(old);
+                  } catch (NotFoundException ignored) {}
+
+                  String body =
+                      "public static org.jetbrains.kotlin.cli.common.ExitCode doMainNoExit(" +
+                      "org.jetbrains.kotlin.cli.common.CLICompiler compiler, java.lang.String[] args) {" +
+                      "  java.lang.System.setProperty(\"java.awt.headless\", \"true\");" +
+                      "  java.lang.System.setProperty(\"kotlin.daemon.enabled\", \"false\");" +
+                      "  java.lang.System.setProperty(\"idea.io.use.nio2\", \"true\");" +
+                      "  java.lang.System.setProperty(\"jna.nosys\", \"true\");" +
+                      "  return compiler.exec(java.lang.System.err, args);" +
+                      "}";
+                  cli.addMethod(CtNewMethod.make(body, cli));
+                  cli.writeFile("work/merged");
+                  System.out.println("PATCHED: static CLICompiler.doMainNoExit(CLICompiler, String[])");
+              }
+          }
+          EOF
+
+          javac -cp work/javassist.jar work/PatchCli.java
+          java -cp work:work/javassist.jar PatchCli
+          javap -cp work/merged org.jetbrains.kotlin.cli.common.CLICompiler | grep doMainNoExit
+
           (cd work/merged && zip -qr ../all_classes.jar .)
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
           ANDROID_JAR=$(find "$ANDROID_HOME/platforms" -name "android.jar" | sort -V | tail -n 1)
