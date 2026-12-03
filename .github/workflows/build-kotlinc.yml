@@ -22,7 +22,7 @@ jobs:
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.5.0/kotlinx-coroutines-core-jvm-1.5.0.jar" -o work/jars/07_coroutines.jar
           curl -fL "https://repo1.maven.org/maven2/org/javassist/javassist/3.30.2-GA/javassist-3.30.2-GA.jar" -o work/javassist.jar
 
-      - name: Unpack, Patch CLICompiler + PathUtil + AndroidUnsafe & Convert to Multi-DEX
+      - name: Unpack, Patch Compiler for Android & Convert to Multi-DEX
         run: |
           for j in work/jars/*.jar; do
             unzip -q -n "$j" "*.class" -d work/merged || true
@@ -171,13 +171,14 @@ jobs:
                       "  java.lang.System.setProperty(\"idea.use.native.fs.for.win\", \"false\");" +
                       "  java.lang.System.setProperty(\"jna.nosys\", \"true\");" +
                       "  java.lang.System.setProperty(\"kotlin.colors.enabled\", \"false\");" +
+                      "  java.io.File jarF = org.jetbrains.kotlin.utils.PathUtil.getResourcePathForClass(org.jetbrains.kotlin.cli.common.CLICompiler.class);" +
+                      "  if (jarF != null && jarF.exists()) java.lang.System.setProperty(\"java.class.path\", jarF.getAbsolutePath());" +
                       "  java.lang.String uh = java.lang.System.getProperty(\"user.home\");" +
                       "  if (uh == null || uh.length() <= 1) java.lang.System.setProperty(\"user.home\", java.lang.System.getProperty(\"java.io.tmpdir\", \"/data/local/tmp\"));" +
                       "  return compiler.exec(java.lang.System.err, args);" +
                       "}";
                   cli.addMethod(CtNewMethod.make(body, cli));
                   cli.writeFile("work/merged");
-                  System.out.println("PATCHED: CLICompiler.doMainNoExit");
 
                   CtClass pathUtil = pool.get("org.jetbrains.kotlin.utils.PathUtil");
                   CtMethod grc = pathUtil.getDeclaredMethod("getResourcePathForClass", new CtClass[]{clsType});
@@ -198,7 +199,6 @@ jobs:
                       "}"
                   );
                   pathUtil.writeFile("work/merged");
-                  System.out.println("PATCHED: PathUtil.getResourcePathForClass");
 
                   try {
                       CtClass pm = pool.get("org.jetbrains.kotlin.com.intellij.openapi.application.PathManager");
@@ -217,7 +217,6 @@ jobs:
                           "}"
                       );
                       pm.writeFile("work/merged");
-                      System.out.println("PATCHED: PathManager.getResourceRoot");
                   } catch (NotFoundException ignored) {}
 
                   final Set<String> unsafeRetMethods = new HashSet<String>(Arrays.asList(
@@ -231,7 +230,6 @@ jobs:
                   List<Path> classFiles = new ArrayList<Path>();
                   Files.walk(root).filter(p -> p.toString().endsWith(".class")).forEach(classFiles::add);
 
-                  int patchedCount = 0;
                   for (Path p : classFiles) {
                       String rel = root.relativize(p).toString().replace('\\', '/');
                       if (rel.startsWith("gvt/kt/")) continue;
@@ -272,16 +270,9 @@ jobs:
                                   }
                               }
                           });
-                          if (touched[0]) {
-                              cc.writeFile("work/merged");
-                              patchedCount++;
-                              System.out.println("PATCHED UNSAFE: " + cn);
-                          }
-                      } catch (Throwable t) {
-                          System.out.println("WARN skip " + cn + ": " + t);
-                      }
+                          if (touched[0]) cc.writeFile("work/merged");
+                      } catch (Throwable ignored) {}
                   }
-                  System.out.println("TOTAL UNSAFE CLASSES PATCHED: " + patchedCount);
               }
           }
           EOF
@@ -299,13 +290,18 @@ jobs:
             --output work/kotlinc_dex.jar \
             work/all_classes.jar
 
-      - name: Pack Compiler Services & Resources
+      - name: Pack Compiler Services & Resources (Fix extensions/compiler.xml)
         run: |
           for j in work/jars/07_*.jar work/jars/06_*.jar work/jars/05_*.jar work/jars/04_*.jar work/jars/03_*.jar work/jars/02_*.jar work/jars/01_*.jar; do
             unzip -q -o "$j" -d work/res -x "*.class" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF" "META-INF/versions/*" || true
           done
-          mkdir -p work/res/org/jetbrains/kotlin/utils
+          mkdir -p work/res/org/jetbrains/kotlin/utils work/res/extensions work/res/META-INF/extensions
           cp work/merged/org/jetbrains/kotlin/utils/PathUtil.class work/res/org/jetbrains/kotlin/utils/PathUtil.class
+          if [ -f work/res/META-INF/extensions/compiler.xml ]; then
+            cp work/res/META-INF/extensions/compiler.xml work/res/extensions/compiler.xml
+          elif [ -f work/res/extensions/compiler.xml ]; then
+            cp work/res/extensions/compiler.xml work/res/META-INF/extensions/compiler.xml
+          fi
           (cd work/res && zip -qr ../kotlinc_dex.jar .)
           ls -lh work/kotlinc_dex.jar
 
