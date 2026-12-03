@@ -10,7 +10,7 @@ jobs:
   build-dex:
     runs-on: ubuntu-latest
     steps:
-      - name: Download Kotlin 1.9.24 Compiler + Runtime Deps + Javassist
+      - name: Download Kotlin 1.9.24 Compiler + Runtime + StAX XML Deps + Javassist
         run: |
           mkdir -p work/jars work/merged work/res
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.24/kotlin-compiler-embeddable-1.9.24.jar" -o work/jars/01_kotlinc.jar
@@ -20,6 +20,9 @@ jobs:
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar" -o work/jars/05_trove4j.jar
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar" -o work/jars/06_annotations.jar
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.5.0/kotlinx-coroutines-core-jvm-1.5.0.jar" -o work/jars/07_coroutines.jar
+          curl -fL "https://repo1.maven.org/maven2/stax/stax-api/1.0.1/stax-api-1.0.1.jar" -o work/jars/08_stax_api.jar
+          curl -fL "https://repo1.maven.org/maven2/org/codehaus/woodstox/stax2-api/4.2.1/stax2-api-4.2.1.jar" -o work/jars/09_stax2_api.jar
+          curl -fL "https://repo1.maven.org/maven2/com/fasterxml/aalto-xml/1.3.2/aalto-xml-1.3.2.jar" -o work/jars/10_aalto_xml.jar
           curl -fL "https://repo1.maven.org/maven2/org/javassist/javassist/3.30.2-GA/javassist-3.30.2-GA.jar" -o work/javassist.jar
 
       - name: Unpack, Patch Compiler for Android & Convert to Multi-DEX
@@ -27,7 +30,123 @@ jobs:
           for j in work/jars/*.jar; do
             unzip -q -n "$j" "*.class" -d work/merged || true
           done
-          rm -rf work/merged/META-INF work/merged/module-info.class
+          rm -rf work/merged/META-INF work/merged/module-info.class work/merged/javax/xml/namespace work/merged/javax/xml/XMLConstants.class
+
+          cat << 'EOF' > work/AndroidCompat.java
+          package gvt.kt;
+
+          import java.io.*;
+          import java.net.URI;
+          import java.net.URL;
+          import java.util.Enumeration;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipFile;
+
+          public class AndroidCompat {
+              public static File findCompilerJar(Class cls) {
+                  if (cls != null && cls.getClassLoader() != null) {
+                      String clStr = cls.getClassLoader().toString();
+                      int idx = clStr.indexOf("zip file \"");
+                      if (idx >= 0) {
+                          int start = idx + 10;
+                          int end = clStr.indexOf('"', start);
+                          if (end > start) {
+                              File f = new File(clStr.substring(start, end));
+                              if (f.exists()) return f;
+                          }
+                      }
+                      URL u = cls.getResource("/classes.dex");
+                      if (u == null) u = cls.getClassLoader().getResource("classes.dex");
+                      if (u != null) {
+                          String s = u.toString();
+                          if (s.startsWith("jar:")) s = s.substring(4);
+                          int bang = s.indexOf("!/");
+                          if (bang > 0) s = s.substring(0, bang);
+                          if (s.startsWith("file:")) {
+                              try {
+                                  File f = new File(new URI(s));
+                                  if (f.exists()) return f;
+                              } catch (Exception e) {
+                                  File f = new File(s.substring(5));
+                                  if (f.exists()) return f;
+                              }
+                          }
+                      }
+                  }
+                  String[] cands = new String[] {
+                      "/data/user/0/com.gvt.core/files/plugins/kotlin_pack/kotlinc_dex.jar",
+                      "/data/user/0/com.gvt.core/files/kotlin_pack/kotlinc_dex.jar",
+                      "/data/data/com.gvt.core/files/plugins/kotlin_pack/kotlinc_dex.jar",
+                      "/data/data/com.gvt.core/files/kotlin_pack/kotlinc_dex.jar"
+                  };
+                  for (int i = 0; i < cands.length; i++) {
+                      File f = new File(cands[i]);
+                      if (f.exists()) return f;
+                  }
+                  return new File(cands[1]);
+              }
+
+              public static synchronized File getExtensionRootDir(Class cls) {
+                  File jar = findCompilerJar(cls);
+                  File base = (jar != null && jar.getParentFile() != null && jar.getParentFile().canWrite())
+                      ? jar.getParentFile()
+                      : new File(System.getProperty("java.io.tmpdir", "/data/local/tmp"));
+                  File outDir = new File(base, "kt_ext_root");
+                  long len = (jar != null && jar.exists()) ? jar.length() : 0L;
+                  File marker = new File(outDir, ".ok_" + len);
+                  if (marker.exists() && new File(outDir, "extensions/compiler.xml").exists()) {
+                      return outDir;
+                  }
+                  outDir.mkdirs();
+                  if (jar != null && jar.exists()) {
+                      ZipFile zf = null;
+                      try {
+                          zf = new ZipFile(jar);
+                          Enumeration en = zf.entries();
+                          while (en.hasMoreElements()) {
+                              ZipEntry ze = (ZipEntry) en.nextElement();
+                              if (ze.isDirectory()) continue;
+                              String name = ze.getName().replace('\\', '/');
+                              if (name.contains("..")) continue;
+                              boolean keep = name.startsWith("extensions/")
+                                  || name.startsWith("META-INF/extensions/")
+                                  || (name.startsWith("META-INF/") && name.endsWith(".xml"));
+                              if (!keep) continue;
+                              byte[] data = readBytes(zf.getInputStream(ze));
+                              writeFile(new File(outDir, name), data);
+                              if (name.startsWith("META-INF/extensions/")) {
+                                  writeFile(new File(outDir, name.substring(9)), data);
+                              } else if (name.startsWith("extensions/")) {
+                                  writeFile(new File(outDir, "META-INF/" + name), data);
+                              }
+                          }
+                          writeFile(marker, new byte[] { '1' });
+                      } catch (Throwable ignored) {
+                      } finally {
+                          if (zf != null) try { zf.close(); } catch (Throwable ignored) {}
+                      }
+                  }
+                  return outDir;
+              }
+
+              private static byte[] readBytes(InputStream is) throws IOException {
+                  ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  int r;
+                  while ((r = is.read(buf)) != -1) bos.write(buf, 0, r);
+                  is.close();
+                  return bos.toByteArray();
+              }
+
+              private static void writeFile(File f, byte[] data) throws IOException {
+                  File p = f.getParentFile();
+                  if (p != null && !p.exists()) p.mkdirs();
+                  FileOutputStream fos = new FileOutputStream(f);
+                  fos.write(data);
+                  fos.close();
+              }
+          }
+          EOF
 
           cat << 'EOF' > work/AndroidUnsafe.java
           package gvt.kt;
@@ -138,7 +257,7 @@ jobs:
           }
           EOF
 
-          javac -d work/merged work/AndroidUnsafe.java
+          javac -d work/merged work/AndroidCompat.java work/AndroidUnsafe.java
 
           cat << 'EOF' > work/PatchCli.java
           import javassist.*;
@@ -155,7 +274,6 @@ jobs:
                   CtClass cli = pool.get("org.jetbrains.kotlin.cli.common.CLICompiler");
                   CtClass strArr = pool.get("java.lang.String[]");
                   CtClass clsType = pool.get("java.lang.Class");
-                  CtClass strType = pool.get("java.lang.String");
 
                   try {
                       CtMethod old = cli.getDeclaredMethod("doMainNoExit", new CtClass[]{cli, strArr});
@@ -167,11 +285,13 @@ jobs:
                       "org.jetbrains.kotlin.cli.common.CLICompiler compiler, java.lang.String[] args) {" +
                       "  java.lang.System.setProperty(\"java.awt.headless\", \"true\");" +
                       "  java.lang.System.setProperty(\"kotlin.daemon.enabled\", \"false\");" +
-                      "  java.lang.System.setProperty(\"idea.io.use.nio2\", \"true\");" +
+                      "  java.lang.System.setProperty(\"idea.io.use.fallback\", \"true\");" +
+                      "  java.lang.System.setProperty(\"idea.io.use.nio2\", \"false\");" +
                       "  java.lang.System.setProperty(\"idea.use.native.fs.for.win\", \"false\");" +
                       "  java.lang.System.setProperty(\"jna.nosys\", \"true\");" +
                       "  java.lang.System.setProperty(\"kotlin.colors.enabled\", \"false\");" +
-                      "  java.io.File jarF = org.jetbrains.kotlin.utils.PathUtil.getResourcePathForClass(org.jetbrains.kotlin.cli.common.CLICompiler.class);" +
+                      "  java.lang.System.setProperty(\"javax.xml.stream.XMLInputFactory\", \"com.fasterxml.aalto.stax.InputFactoryImpl\");" +
+                      "  java.io.File jarF = gvt.kt.AndroidCompat.findCompilerJar(org.jetbrains.kotlin.cli.common.CLICompiler.class);" +
                       "  if (jarF != null && jarF.exists()) java.lang.System.setProperty(\"java.class.path\", jarF.getAbsolutePath());" +
                       "  java.lang.String uh = java.lang.System.getProperty(\"user.home\");" +
                       "  if (uh == null || uh.length() <= 1) java.lang.System.setProperty(\"user.home\", java.lang.System.getProperty(\"java.io.tmpdir\", \"/data/local/tmp\"));" +
@@ -182,22 +302,7 @@ jobs:
 
                   CtClass pathUtil = pool.get("org.jetbrains.kotlin.utils.PathUtil");
                   CtMethod grc = pathUtil.getDeclaredMethod("getResourcePathForClass", new CtClass[]{clsType});
-                  grc.setBody(
-                      "{" +
-                      "  java.net.URL u = $1.getResource(\"/\" + $1.getName().replace('.', '/') + \".class\");" +
-                      "  if (u == null) u = $1.getResource(\"/classes.dex\");" +
-                      "  if (u == null && $1.getClassLoader() != null) u = $1.getClassLoader().getResource(\"classes.dex\");" +
-                      "  if (u == null) return new java.io.File(\"/data/user/0/com.gvt.core/files/kotlin_pack/kotlinc_dex.jar\");" +
-                      "  java.lang.String s = u.toString();" +
-                      "  if (s.startsWith(\"jar:\")) s = s.substring(4);" +
-                      "  int bang = s.indexOf(\"!/\");" +
-                      "  if (bang > 0) s = s.substring(0, bang);" +
-                      "  if (s.startsWith(\"file:\")) {" +
-                      "    try { return new java.io.File(new java.net.URI(s)); } catch (java.lang.Exception e) { return new java.io.File(s.substring(5)); }" +
-                      "  }" +
-                      "  return new java.io.File(s);" +
-                      "}"
-                  );
+                  grc.setBody("{ return gvt.kt.AndroidCompat.findCompilerJar($1); }");
                   pathUtil.writeFile("work/merged");
 
                   try {
@@ -205,13 +310,56 @@ jobs:
                       for (CtMethod m : pm.getDeclaredMethods("getResourceRoot")) {
                           m.insertAfter(
                               "if ($_ == null) {" +
-                              "  java.io.File f = org.jetbrains.kotlin.utils.PathUtil.getResourcePathForClass(org.jetbrains.kotlin.cli.common.CLICompiler.class);" +
+                              "  java.io.File f = gvt.kt.AndroidCompat.findCompilerJar(org.jetbrains.kotlin.cli.common.CLICompiler.class);" +
                               "  if (f != null && f.exists()) $_ = f.getAbsolutePath();" +
                               "}"
                           );
                       }
                       pm.writeFile("work/merged");
                   } catch (NotFoundException ignored) {}
+
+                  try {
+                      CtClass kceComp = pool.get("org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment$Companion");
+                      CtClass cae = pool.get("org.jetbrains.kotlin.com.intellij.core.CoreApplicationEnvironment");
+                      boolean hasPath = false;
+                      for (CtMethod cm : cae.getDeclaredMethods("registerExtensionPointAndExtensions")) {
+                          CtClass[] pts = cm.getParameterTypes();
+                          if (pts.length == 3 && pts[0].getName().equals("java.nio.file.Path")) {
+                              hasPath = true;
+                          }
+                      }
+                      String rootExpr = hasPath ? "root.toPath()" : "root";
+                      for (CtMethod rm : kceComp.getDeclaredMethods("registerApplicationExtensionPointsAndExtensionsFrom")) {
+                          if (rm.getParameterTypes().length == 2) {
+                              rm.setBody(
+                                  "{" +
+                                  "  java.io.File root = gvt.kt.AndroidCompat.getExtensionRootDir(org.jetbrains.kotlin.cli.common.CLICompiler.class);" +
+                                  "  org.jetbrains.kotlin.com.intellij.core.CoreApplicationEnvironment.registerExtensionPointAndExtensions(" +
+                                  "    " + rootExpr + "," +
+                                  "    $2," +
+                                  "    org.jetbrains.kotlin.com.intellij.openapi.extensions.Extensions.getRootArea()" +
+                                  "  );" +
+                                  "}"
+                              );
+                              System.out.println("PATCHED: registerApplicationExtensionPointsAndExtensionsFrom (hasPath=" + hasPath + ")");
+                          }
+                      }
+                      kceComp.writeFile("work/merged");
+                  } catch (Throwable t) {
+                      System.out.println("WARN kce patch: " + t);
+                  }
+
+                  try {
+                      CtClass bbc = pool.get("org.jetbrains.kotlin.cli.jvm.compiler.jarfs.ByteBufferCleaner");
+                      CtClass thr = pool.get("java.lang.Throwable");
+                      for (CtMethod bm : bbc.getDeclaredMethods()) {
+                          if (bm.getName().contains("unmap") && bm.getReturnType() == CtClass.voidType) {
+                              bm.addCatch("{ return; }", thr);
+                              System.out.println("PATCHED: ByteBufferCleaner." + bm.getName());
+                          }
+                      }
+                      bbc.writeFile("work/merged");
+                  } catch (Throwable ignored) {}
 
                   final Set<String> unsafeRetMethods = new HashSet<String>(Arrays.asList(
                       "getAndAddInt", "getAndAddLong", "getAndSetInt", "getAndSetLong", "getAndSetObject"
@@ -286,15 +434,16 @@ jobs:
 
       - name: Pack Compiler Services & Resources
         run: |
-          for j in work/jars/07_*.jar work/jars/06_*.jar work/jars/05_*.jar work/jars/04_*.jar work/jars/03_*.jar work/jars/02_*.jar work/jars/01_*.jar; do
+          for j in work/jars/10_*.jar work/jars/09_*.jar work/jars/08_*.jar work/jars/07_*.jar work/jars/06_*.jar work/jars/05_*.jar work/jars/04_*.jar work/jars/03_*.jar work/jars/02_*.jar work/jars/01_*.jar; do
             unzip -q -o "$j" -d work/res -x "*.class" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF" "META-INF/versions/*" || true
           done
           mkdir -p work/res/org/jetbrains/kotlin/utils work/res/extensions work/res/META-INF/extensions
           cp work/merged/org/jetbrains/kotlin/utils/PathUtil.class work/res/org/jetbrains/kotlin/utils/PathUtil.class
-          if [ -f work/res/META-INF/extensions/compiler.xml ]; then
-            cp work/res/META-INF/extensions/compiler.xml work/res/extensions/compiler.xml
-          elif [ -f work/res/extensions/compiler.xml ]; then
-            cp work/res/extensions/compiler.xml work/res/META-INF/extensions/compiler.xml
+          if [ -d work/res/META-INF/extensions ]; then
+            cp -r work/res/META-INF/extensions/* work/res/extensions/ 2>/dev/null || true
+          fi
+          if [ -d work/res/extensions ]; then
+            cp -r work/res/extensions/* work/res/META-INF/extensions/ 2>/dev/null || true
           fi
           (cd work/res && zip -qr ../kotlinc_dex.jar .)
           ls -lh work/kotlinc_dex.jar
