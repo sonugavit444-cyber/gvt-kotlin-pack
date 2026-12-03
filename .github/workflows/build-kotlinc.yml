@@ -1,0 +1,43 @@
+name: Build GVT Kotlin Pre-DEX Pack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-dex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Kotlin 1.9.24 Compiler JAR
+        run: |
+          mkdir -p work/res
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.24/kotlin-compiler-embeddable-1.9.24.jar" -o work/kotlinc.jar
+
+      - name: Convert kotlinc.jar to Android Multi-DEX (D8)
+        run: |
+          D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
+          ANDROID_JAR=$(find "$ANDROID_HOME/platforms" -name "android.jar" | sort -V | tail -n 1)
+          echo "Using D8: $D8_JAR"
+          echo "Using Platform: $ANDROID_JAR"
+          java -Xmx6g -cp "$D8_JAR" com.android.tools.r8.D8 \
+            --release \
+            --min-api 26 \
+            --lib "$ANDROID_JAR" \
+            --output work/kotlinc_dex.jar \
+            work/kotlinc.jar
+
+      - name: Pack Kotlin Compiler Services & Resources into kotlinc_dex.jar
+        run: |
+          cd work
+          unzip -q -o kotlinc.jar -d res -x "*.class" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF"
+          cd res && zip -qr ../kotlinc_dex.jar .
+          ls -lh ../kotlinc_dex.jar
+
+      - name: Upload Release Asset (Direct Pull URL)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.9.24
+          name: GVT Kotlin 1.9.24 Pre-DEX Pack
+          files: work/kotlinc_dex.jar
