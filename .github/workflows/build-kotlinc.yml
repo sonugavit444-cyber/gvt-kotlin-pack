@@ -10,32 +10,42 @@ jobs:
   build-dex:
     runs-on: ubuntu-latest
     steps:
-      - name: Download Kotlin 1.9.24 Compiler JAR
+      - name: Download Kotlin 1.9.24 Compiler + Runtime Deps
         run: |
-          mkdir -p work/res
-          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.24/kotlin-compiler-embeddable-1.9.24.jar" -o work/kotlinc.jar
+          mkdir -p work/jars work/merged work/res
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.24/kotlin-compiler-embeddable-1.9.24.jar" -o work/jars/01_kotlinc.jar
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.9.24/kotlin-stdlib-1.9.24.jar" -o work/jars/02_stdlib.jar
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-reflect/1.9.24/kotlin-reflect-1.9.24.jar" -o work/jars/03_reflect.jar
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-script-runtime/1.9.24/kotlin-script-runtime-1.9.24.jar" -o work/jars/04_script.jar
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar" -o work/jars/05_trove4j.jar
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar" -o work/jars/06_annotations.jar
+          curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.5.0/kotlinx-coroutines-core-jvm-1.5.0.jar" -o work/jars/07_coroutines.jar
 
-      - name: Convert kotlinc.jar to Android Multi-DEX (D8)
+      - name: Merge & Convert to Android Multi-DEX (D8)
         run: |
+          for j in work/jars/*.jar; do
+            unzip -q -n "$j" "*.class" -d work/merged || true
+          done
+          rm -rf work/merged/META-INF work/merged/module-info.class
+          (cd work/merged && zip -qr ../all_classes.jar .)
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
           ANDROID_JAR=$(find "$ANDROID_HOME/platforms" -name "android.jar" | sort -V | tail -n 1)
-          echo "Using D8: $D8_JAR"
-          echo "Using Platform: $ANDROID_JAR"
           java -Xmx6g -cp "$D8_JAR" com.android.tools.r8.D8 \
             --release \
             --min-api 26 \
             --lib "$ANDROID_JAR" \
             --output work/kotlinc_dex.jar \
-            work/kotlinc.jar
+            work/all_classes.jar
 
-      - name: Pack Kotlin Compiler Services & Resources into kotlinc_dex.jar
+      - name: Pack Compiler Services & Resources
         run: |
-          cd work
-          unzip -q -o kotlinc.jar -d res -x "*.class" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF"
-          cd res && zip -qr ../kotlinc_dex.jar .
-          ls -lh ../kotlinc_dex.jar
+          for j in work/jars/07_*.jar work/jars/06_*.jar work/jars/05_*.jar work/jars/04_*.jar work/jars/03_*.jar work/jars/02_*.jar work/jars/01_*.jar; do
+            unzip -q -o "$j" -d work/res -x "*.class" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF" "META-INF/versions/*" || true
+          done
+          (cd work/res && zip -qr ../kotlinc_dex.jar .)
+          ls -lh work/kotlinc_dex.jar
 
-      - name: Upload Release Asset (Direct Pull URL)
+      - name: Upload Updated Release Asset
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.9.24
