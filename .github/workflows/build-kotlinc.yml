@@ -25,7 +25,7 @@ jobs:
           curl -fL "https://repo1.maven.org/maven2/com/fasterxml/aalto-xml/1.3.2/aalto-xml-1.3.2.jar" -o work/jars/10_aalto_xml.jar
           curl -fL "https://repo1.maven.org/maven2/org/javassist/javassist/3.30.2-GA/javassist-3.30.2-GA.jar" -o work/javassist.jar
 
-      - name: Unpack, Patch Compiler + Auto-Stub Desktop APIs & Convert to Multi-DEX
+      - name: Unpack, Patch Compiler + Safe Auto-Stub Desktop APIs & Convert to Multi-DEX
         run: |
           for j in work/jars/*.jar; do
             unzip -q -n "$j" "*.class" -d work/merged || true
@@ -748,13 +748,35 @@ jobs:
                   }
 
                   int written = 0;
-                  for (CtClass st : stubs.values()) {
+                  int fallbackCount = 0;
+                  for (Map.Entry<String, CtClass> e : stubs.entrySet()) {
+                      String cn = e.getKey();
+                      CtClass st = e.getValue();
+                      byte[] bytes = null;
                       try {
-                          st.writeFile(mergedDir);
+                          st.getClassFile().setMajorVersion(ClassFile.JAVA_8);
+                          bytes = st.toBytecode();
+                      } catch (Throwable t1) {
+                          try {
+                              ClassPool mini = new ClassPool(false);
+                              mini.insertClassPath(androidJar);
+                              CtClass jc = jdkMap.get(cn);
+                              CtClass fb = (jc != null && jc.isAnnotation()) ? mini.makeAnnotation(cn)
+                                  : (jc != null && jc.isInterface()) ? mini.makeInterface(cn)
+                                  : mini.makeClass(cn);
+                              fb.getClassFile().setMajorVersion(ClassFile.JAVA_8);
+                              bytes = fb.toBytecode();
+                              fallbackCount++;
+                          } catch (Throwable ignored) {}
+                      }
+                      if (bytes != null && bytes.length >= 24) {
+                          Path outPath = root.resolve(cn.replace('.', '/') + ".class");
+                          if (outPath.getParent() != null) Files.createDirectories(outPath.getParent());
+                          Files.write(outPath, bytes);
                           written++;
-                      } catch (Throwable ignored) {}
+                      }
                   }
-                  System.out.println("GENERATED ANDROID DESKTOP STUBS: " + written);
+                  System.out.println("GENERATED ANDROID DESKTOP STUBS: " + written + " (fallback=" + fallbackCount + ")");
               }
           }
           EOF
@@ -766,6 +788,7 @@ jobs:
           java -cp work:work/javassist.jar PatchCli
           java -cp work:work/javassist.jar StubGen "$ANDROID_JAR" work/merged
 
+          find work/merged -type f -name "*.class" -size -24c -delete
           (cd work/merged && zip -qr ../all_classes.jar .)
           java -Xmx6g -cp "$D8_JAR" com.android.tools.r8.D8 \
             --release \
