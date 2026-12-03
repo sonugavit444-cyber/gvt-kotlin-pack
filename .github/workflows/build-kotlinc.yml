@@ -22,15 +22,131 @@ jobs:
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.5.0/kotlinx-coroutines-core-jvm-1.5.0.jar" -o work/jars/07_coroutines.jar
           curl -fL "https://repo1.maven.org/maven2/org/javassist/javassist/3.30.2-GA/javassist-3.30.2-GA.jar" -o work/javassist.jar
 
-      - name: Unpack, Patch CLICompiler + PathUtil & Convert to Multi-DEX (D8)
+      - name: Unpack, Patch CLICompiler + PathUtil + AndroidUnsafe & Convert to Multi-DEX
         run: |
           for j in work/jars/*.jar; do
             unzip -q -n "$j" "*.class" -d work/merged || true
           done
           rm -rf work/merged/META-INF work/merged/module-info.class
 
+          cat << 'EOF' > work/AndroidUnsafe.java
+          package gvt.kt;
+
+          import java.lang.invoke.MethodHandle;
+          import java.lang.invoke.MethodHandles;
+          import java.lang.invoke.MethodType;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.lang.reflect.Modifier;
+          import sun.misc.Unsafe;
+
+          public class AndroidUnsafe {
+              private static final Unsafe U;
+              static {
+                  Unsafe u = null;
+                  try {
+                      Field f = Unsafe.class.getDeclaredField("theUnsafe");
+                      f.setAccessible(true);
+                      u = (Unsafe) f.get(null);
+                  } catch (Throwable t) {
+                      try {
+                          Field f = Unsafe.class.getDeclaredField("THE_ONE");
+                          f.setAccessible(true);
+                          u = (Unsafe) f.get(null);
+                      } catch (Throwable ignored) {}
+                  }
+                  U = u;
+              }
+
+              public static int getAndAddInt(Object o, long offset, int delta) {
+                  int v;
+                  do { v = U.getIntVolatile(o, offset); } while (!U.compareAndSwapInt(o, offset, v, v + delta));
+                  return v;
+              }
+
+              public static long getAndAddLong(Object o, long offset, long delta) {
+                  long v;
+                  do { v = U.getLongVolatile(o, offset); } while (!U.compareAndSwapLong(o, offset, v, v + delta));
+                  return v;
+              }
+
+              public static int getAndSetInt(Object o, long offset, int newValue) {
+                  int v;
+                  do { v = U.getIntVolatile(o, offset); } while (!U.compareAndSwapInt(o, offset, v, newValue));
+                  return v;
+              }
+
+              public static long getAndSetLong(Object o, long offset, long newValue) {
+                  long v;
+                  do { v = U.getLongVolatile(o, offset); } while (!U.compareAndSwapLong(o, offset, v, newValue));
+                  return v;
+              }
+
+              public static Object getAndSetObject(Object o, long offset, Object newValue) {
+                  Object v;
+                  do { v = U.getObjectVolatile(o, offset); } while (!U.compareAndSwapObject(o, offset, v, newValue));
+                  return v;
+              }
+
+              public static void loadFence() {}
+              public static void storeFence() {}
+              public static void fullFence() {}
+
+              public static int getAndAddInt(Unsafe u, Object o, long offset, int delta) { return getAndAddInt(o, offset, delta); }
+              public static long getAndAddLong(Unsafe u, Object o, long offset, long delta) { return getAndAddLong(o, offset, delta); }
+              public static int getAndSetInt(Unsafe u, Object o, long offset, int newValue) { return getAndSetInt(o, offset, newValue); }
+              public static long getAndSetLong(Unsafe u, Object o, long offset, long newValue) { return getAndSetLong(o, offset, newValue); }
+              public static Object getAndSetObject(Unsafe u, Object o, long offset, Object newValue) { return getAndSetObject(o, offset, newValue); }
+              public static void loadFence(Unsafe u) {}
+              public static void storeFence(Unsafe u) {}
+              public static void fullFence(Unsafe u) {}
+
+              public static Method resolveMethod(Class cls, String name, Class[] params, boolean declared) throws NoSuchMethodException {
+                  try {
+                      return declared ? cls.getDeclaredMethod(name, params) : cls.getMethod(name, params);
+                  } catch (NoSuchMethodException e) {
+                      if (cls == Unsafe.class || (cls != null && "sun.misc.Unsafe".equals(cls.getName()))) {
+                          try {
+                              return AndroidUnsafe.class.getMethod(name, params);
+                          } catch (NoSuchMethodException ignored) {}
+                      }
+                      throw e;
+                  }
+              }
+
+              public static MethodHandle resolveUnreflect(MethodHandles.Lookup lookup, Method m) throws IllegalAccessException {
+                  MethodHandle mh = lookup.unreflect(m);
+                  if (m != null && m.getDeclaringClass() == AndroidUnsafe.class && Modifier.isStatic(m.getModifiers())) {
+                      return MethodHandles.dropArguments(mh, 0, Unsafe.class);
+                  }
+                  return mh;
+              }
+
+              public static MethodHandle resolveVirtual(MethodHandles.Lookup lookup, Class refc, String name, MethodType type) throws NoSuchMethodException, IllegalAccessException {
+                  try {
+                      return lookup.findVirtual(refc, name, type);
+                  } catch (NoSuchMethodException e) {
+                      if (refc == Unsafe.class || (refc != null && "sun.misc.Unsafe".equals(refc.getName()))) {
+                          try {
+                              MethodHandle mh = MethodHandles.publicLookup().findStatic(AndroidUnsafe.class, name, type);
+                              return MethodHandles.dropArguments(mh, 0, Unsafe.class);
+                          } catch (Throwable ignored) {}
+                      }
+                      throw e;
+                  }
+              }
+          }
+          EOF
+
+          javac -d work/merged work/AndroidUnsafe.java
+
           cat << 'EOF' > work/PatchCli.java
           import javassist.*;
+          import javassist.expr.*;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+          import java.util.*;
 
           public class PatchCli {
               public static void main(String[] args) throws Exception {
@@ -103,6 +219,69 @@ jobs:
                       pm.writeFile("work/merged");
                       System.out.println("PATCHED: PathManager.getResourceRoot");
                   } catch (NotFoundException ignored) {}
+
+                  final Set<String> unsafeRetMethods = new HashSet<String>(Arrays.asList(
+                      "getAndAddInt", "getAndAddLong", "getAndSetInt", "getAndSetLong", "getAndSetObject"
+                  ));
+                  final Set<String> unsafeVoidMethods = new HashSet<String>(Arrays.asList(
+                      "loadFence", "storeFence", "fullFence"
+                  ));
+
+                  Path root = Paths.get("work/merged");
+                  List<Path> classFiles = new ArrayList<Path>();
+                  Files.walk(root).filter(p -> p.toString().endsWith(".class")).forEach(classFiles::add);
+
+                  int patchedCount = 0;
+                  for (Path p : classFiles) {
+                      String rel = root.relativize(p).toString().replace('\\', '/');
+                      if (rel.startsWith("gvt/kt/")) continue;
+                      byte[] raw = Files.readAllBytes(p);
+                      String txt = new String(raw, StandardCharsets.ISO_8859_1);
+                      if (!txt.contains("Unsafe")) continue;
+                      if (!txt.contains("getAndAdd") && !txt.contains("getAndSet") && !txt.contains("Fence")) continue;
+
+                      String cn = rel.substring(0, rel.length() - 6).replace('/', '.');
+                      try {
+                          CtClass cc = pool.get(cn);
+                          final boolean[] touched = new boolean[]{false};
+                          cc.instrument(new ExprEditor() {
+                              @Override
+                              public void edit(MethodCall m) throws CannotCompileException {
+                                  String owner = m.getClassName();
+                                  String mn = m.getMethodName();
+                                  if ("sun.misc.Unsafe".equals(owner)) {
+                                      if (unsafeRetMethods.contains(mn)) {
+                                          m.replace("$_ = ($r) gvt.kt.AndroidUnsafe." + mn + "($0, $$);");
+                                          touched[0] = true;
+                                      } else if (unsafeVoidMethods.contains(mn)) {
+                                          m.replace("gvt.kt.AndroidUnsafe." + mn + "($0);");
+                                          touched[0] = true;
+                                      }
+                                  } else if ("java.lang.Class".equals(owner) && ("getMethod".equals(mn) || "getDeclaredMethod".equals(mn))) {
+                                      boolean decl = "getDeclaredMethod".equals(mn);
+                                      m.replace("$_ = gvt.kt.AndroidUnsafe.resolveMethod($0, $1, $2, " + decl + ");");
+                                      touched[0] = true;
+                                  } else if ("java.lang.invoke.MethodHandles$Lookup".equals(owner)) {
+                                      if ("unreflect".equals(mn)) {
+                                          m.replace("$_ = gvt.kt.AndroidUnsafe.resolveUnreflect($0, $1);");
+                                          touched[0] = true;
+                                      } else if ("findVirtual".equals(mn)) {
+                                          m.replace("$_ = gvt.kt.AndroidUnsafe.resolveVirtual($0, $1, $2, $3);");
+                                          touched[0] = true;
+                                      }
+                                  }
+                              }
+                          });
+                          if (touched[0]) {
+                              cc.writeFile("work/merged");
+                              patchedCount++;
+                              System.out.println("PATCHED UNSAFE: " + cn);
+                          }
+                      } catch (Throwable t) {
+                          System.out.println("WARN skip " + cn + ": " + t);
+                      }
+                  }
+                  System.out.println("TOTAL UNSAFE CLASSES PATCHED: " + patchedCount);
               }
           }
           EOF
