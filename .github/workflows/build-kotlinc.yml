@@ -202,20 +202,14 @@ jobs:
 
                   try {
                       CtClass pm = pool.get("org.jetbrains.kotlin.com.intellij.openapi.application.PathManager");
-                      CtMethod grr = pm.getDeclaredMethod("getResourceRoot", new CtClass[]{clsType, strType});
-                      grr.insertAfter(
-                          "if ($_ == null && $2 != null && $2.endsWith(\".class\")) {" +
-                          "  java.net.URL u = $1.getResource(\"/classes.dex\");" +
-                          "  if (u != null) {" +
-                          "    java.lang.String s = u.toString();" +
-                          "    if (s.startsWith(\"jar:\")) s = s.substring(4);" +
-                          "    int b = s.indexOf(\"!/\");" +
-                          "    if (b > 0) s = s.substring(0, b);" +
-                          "    if (s.startsWith(\"file:\")) s = s.substring(5);" +
-                          "    $_ = s;" +
-                          "  }" +
-                          "}"
-                      );
+                      for (CtMethod m : pm.getDeclaredMethods("getResourceRoot")) {
+                          m.insertAfter(
+                              "if ($_ == null) {" +
+                              "  java.io.File f = org.jetbrains.kotlin.utils.PathUtil.getResourcePathForClass(org.jetbrains.kotlin.cli.common.CLICompiler.class);" +
+                              "  if (f != null && f.exists()) $_ = f.getAbsolutePath();" +
+                              "}"
+                          );
+                      }
                       pm.writeFile("work/merged");
                   } catch (NotFoundException ignored) {}
 
@@ -290,7 +284,7 @@ jobs:
             --output work/kotlinc_dex.jar \
             work/all_classes.jar
 
-      - name: Pack Compiler Services & Resources (Fix extensions/compiler.xml)
+      - name: Pack Compiler Services & Resources
         run: |
           for j in work/jars/07_*.jar work/jars/06_*.jar work/jars/05_*.jar work/jars/04_*.jar work/jars/03_*.jar work/jars/02_*.jar work/jars/01_*.jar; do
             unzip -q -o "$j" -d work/res -x "*.class" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF" "META-INF/versions/*" || true
