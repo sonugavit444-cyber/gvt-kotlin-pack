@@ -22,7 +22,7 @@ jobs:
           curl -fL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.5.0/kotlinx-coroutines-core-jvm-1.5.0.jar" -o work/jars/07_coroutines.jar
           curl -fL "https://repo1.maven.org/maven2/org/javassist/javassist/3.30.2-GA/javassist-3.30.2-GA.jar" -o work/javassist.jar
 
-      - name: Unpack, Patch CLICompiler.doMainNoExit & Convert to Multi-DEX (D8)
+      - name: Unpack, Patch CLICompiler + PathUtil & Convert to Multi-DEX (D8)
         run: |
           for j in work/jars/*.jar; do
             unzip -q -n "$j" "*.class" -d work/merged || true
@@ -38,6 +38,8 @@ jobs:
                   pool.insertClassPath("work/merged");
                   CtClass cli = pool.get("org.jetbrains.kotlin.cli.common.CLICompiler");
                   CtClass strArr = pool.get("java.lang.String[]");
+                  CtClass clsType = pool.get("java.lang.Class");
+                  CtClass strType = pool.get("java.lang.String");
 
                   try {
                       CtMethod old = cli.getDeclaredMethod("doMainNoExit", new CtClass[]{cli, strArr});
@@ -50,19 +52,63 @@ jobs:
                       "  java.lang.System.setProperty(\"java.awt.headless\", \"true\");" +
                       "  java.lang.System.setProperty(\"kotlin.daemon.enabled\", \"false\");" +
                       "  java.lang.System.setProperty(\"idea.io.use.nio2\", \"true\");" +
+                      "  java.lang.System.setProperty(\"idea.use.native.fs.for.win\", \"false\");" +
                       "  java.lang.System.setProperty(\"jna.nosys\", \"true\");" +
+                      "  java.lang.System.setProperty(\"kotlin.colors.enabled\", \"false\");" +
+                      "  java.lang.String uh = java.lang.System.getProperty(\"user.home\");" +
+                      "  if (uh == null || uh.length() <= 1) java.lang.System.setProperty(\"user.home\", java.lang.System.getProperty(\"java.io.tmpdir\", \"/data/local/tmp\"));" +
                       "  return compiler.exec(java.lang.System.err, args);" +
                       "}";
                   cli.addMethod(CtNewMethod.make(body, cli));
                   cli.writeFile("work/merged");
-                  System.out.println("PATCHED: static CLICompiler.doMainNoExit(CLICompiler, String[])");
+                  System.out.println("PATCHED: CLICompiler.doMainNoExit");
+
+                  CtClass pathUtil = pool.get("org.jetbrains.kotlin.utils.PathUtil");
+                  CtMethod grc = pathUtil.getDeclaredMethod("getResourcePathForClass", new CtClass[]{clsType});
+                  grc.setBody(
+                      "{" +
+                      "  java.net.URL u = $1.getResource(\"/\" + $1.getName().replace('.', '/') + \".class\");" +
+                      "  if (u == null) u = $1.getResource(\"/classes.dex\");" +
+                      "  if (u == null && $1.getClassLoader() != null) u = $1.getClassLoader().getResource(\"classes.dex\");" +
+                      "  if (u == null) return new java.io.File(\"/data/user/0/com.gvt.core/files/kotlin_pack/kotlinc_dex.jar\");" +
+                      "  java.lang.String s = u.toString();" +
+                      "  if (s.startsWith(\"jar:\")) s = s.substring(4);" +
+                      "  int bang = s.indexOf(\"!/\");" +
+                      "  if (bang > 0) s = s.substring(0, bang);" +
+                      "  if (s.startsWith(\"file:\")) {" +
+                      "    try { return new java.io.File(new java.net.URI(s)); } catch (java.lang.Exception e) { return new java.io.File(s.substring(5)); }" +
+                      "  }" +
+                      "  return new java.io.File(s);" +
+                      "}"
+                  );
+                  pathUtil.writeFile("work/merged");
+                  System.out.println("PATCHED: PathUtil.getResourcePathForClass");
+
+                  try {
+                      CtClass pm = pool.get("org.jetbrains.kotlin.com.intellij.openapi.application.PathManager");
+                      CtMethod grr = pm.getDeclaredMethod("getResourceRoot", new CtClass[]{clsType, strType});
+                      grr.insertAfter(
+                          "if ($_ == null && $2 != null && $2.endsWith(\".class\")) {" +
+                          "  java.net.URL u = $1.getResource(\"/classes.dex\");" +
+                          "  if (u != null) {" +
+                          "    java.lang.String s = u.toString();" +
+                          "    if (s.startsWith(\"jar:\")) s = s.substring(4);" +
+                          "    int b = s.indexOf(\"!/\");" +
+                          "    if (b > 0) s = s.substring(0, b);" +
+                          "    if (s.startsWith(\"file:\")) s = s.substring(5);" +
+                          "    $_ = s;" +
+                          "  }" +
+                          "}"
+                      );
+                      pm.writeFile("work/merged");
+                      System.out.println("PATCHED: PathManager.getResourceRoot");
+                  } catch (NotFoundException ignored) {}
               }
           }
           EOF
 
           javac -cp work/javassist.jar work/PatchCli.java
           java -cp work:work/javassist.jar PatchCli
-          javap -cp work/merged org.jetbrains.kotlin.cli.common.CLICompiler | grep doMainNoExit
 
           (cd work/merged && zip -qr ../all_classes.jar .)
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
@@ -79,6 +125,8 @@ jobs:
           for j in work/jars/07_*.jar work/jars/06_*.jar work/jars/05_*.jar work/jars/04_*.jar work/jars/03_*.jar work/jars/02_*.jar work/jars/01_*.jar; do
             unzip -q -o "$j" -d work/res -x "*.class" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF" "META-INF/versions/*" || true
           done
+          mkdir -p work/res/org/jetbrains/kotlin/utils
+          cp work/merged/org/jetbrains/kotlin/utils/PathUtil.class work/res/org/jetbrains/kotlin/utils/PathUtil.class
           (cd work/res && zip -qr ../kotlinc_dex.jar .)
           ls -lh work/kotlinc_dex.jar
 
