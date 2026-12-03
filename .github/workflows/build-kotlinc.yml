@@ -25,7 +25,7 @@ jobs:
           curl -fL "https://repo1.maven.org/maven2/com/fasterxml/aalto-xml/1.3.2/aalto-xml-1.3.2.jar" -o work/jars/10_aalto_xml.jar
           curl -fL "https://repo1.maven.org/maven2/org/javassist/javassist/3.30.2-GA/javassist-3.30.2-GA.jar" -o work/javassist.jar
 
-      - name: Unpack, Patch Compiler for Android & Convert to Multi-DEX
+      - name: Unpack, Patch Compiler + Auto-Stub Desktop APIs & Convert to Multi-DEX
         run: |
           for j in work/jars/*.jar; do
             unzip -q -n "$j" "*.class" -d work/merged || true
@@ -341,13 +341,10 @@ jobs:
                                   "  );" +
                                   "}"
                               );
-                              System.out.println("PATCHED: registerApplicationExtensionPointsAndExtensionsFrom (hasPath=" + hasPath + ")");
                           }
                       }
                       kceComp.writeFile("work/merged");
-                  } catch (Throwable t) {
-                      System.out.println("WARN kce patch: " + t);
-                  }
+                  } catch (Throwable ignored) {}
 
                   try {
                       CtClass bbc = pool.get("org.jetbrains.kotlin.cli.jvm.compiler.jarfs.ByteBufferCleaner");
@@ -355,7 +352,6 @@ jobs:
                       for (CtMethod bm : bbc.getDeclaredMethods()) {
                           if (bm.getName().contains("unmap") && bm.getReturnType() == CtClass.voidType) {
                               bm.addCatch("{ return; }", thr);
-                              System.out.println("PATCHED: ByteBufferCleaner." + bm.getName());
                           }
                       }
                       bbc.writeFile("work/merged");
@@ -419,12 +415,358 @@ jobs:
           }
           EOF
 
-          javac -cp work/javassist.jar work/PatchCli.java
-          java -cp work:work/javassist.jar PatchCli
+          cat << 'EOF' > work/StubGen.java
+          import javassist.*;
+          import javassist.bytecode.*;
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+          import java.util.zip.*;
 
-          (cd work/merged && zip -qr ../all_classes.jar .)
+          public class StubGen {
+              static boolean isStubbable(String cn) {
+                  if (cn == null || cn.length() <= 2) return false;
+                  if (cn.equals("sun.misc.Unsafe")) return false;
+                  return cn.startsWith("javax.")
+                      || cn.startsWith("java.awt.")
+                      || cn.startsWith("java.beans.")
+                      || cn.startsWith("java.applet.")
+                      || cn.startsWith("java.rmi.")
+                      || cn.startsWith("java.lang.management.")
+                      || cn.startsWith("java.lang.instrument.")
+                      || cn.startsWith("com.sun.management.")
+                      || cn.startsWith("org.w3c.dom.")
+                      || cn.startsWith("org.xml.sax.")
+                      || cn.startsWith("sun.awt.")
+                      || cn.startsWith("sun.swing.")
+                      || cn.startsWith("sun.font.")
+                      || cn.startsWith("sun.java2d.");
+              }
+
+              static String normalizeClassName(String raw) {
+                  if (raw == null) return null;
+                  String s = raw.trim();
+                  while (s.startsWith("[")) s = s.substring(1);
+                  if (s.startsWith("L") && s.endsWith(";")) s = s.substring(1, s.length() - 1);
+                  s = s.replace('/', '.');
+                  if (s.length() <= 2 || s.indexOf('.') < 0) return null;
+                  return s;
+              }
+
+              static void scanDesc(String s, Set<String> out) {
+                  if (s == null) return;
+                  int idx = 0;
+                  int len = s.length();
+                  while (idx < len) {
+                      int l = s.indexOf('L', idx);
+                      if (l < 0) break;
+                      int semi = s.indexOf(';', l + 1);
+                      if (semi < 0) break;
+                      String cand = s.substring(l + 1, semi);
+                      boolean ok = cand.length() > 2 && cand.indexOf('/') > 0;
+                      if (ok) {
+                          for (int k = 0; k < cand.length(); k++) {
+                              char c = cand.charAt(k);
+                              if (!Character.isJavaIdentifierPart(c) && c != '/') {
+                                  ok = false;
+                                  break;
+                              }
+                          }
+                      }
+                      if (ok) {
+                          out.add(cand.replace('/', '.'));
+                          idx = semi + 1;
+                      } else {
+                          idx = l + 1;
+                      }
+                  }
+              }
+
+              static String defaultArg(CtClass t) {
+                  if (t == CtClass.booleanType) return "false";
+                  if (t.isPrimitive()) return "(" + t.getName() + ") 0";
+                  return "(" + t.getName() + ") null";
+              }
+
+              static String defaultReturnBody(CtClass retType) {
+                  if (retType == CtClass.voidType) return "{}";
+                  if (retType == CtClass.booleanType) return "{ return false; }";
+                  if (retType.isPrimitive()) return "{ return (" + retType.getName() + ") 0; }";
+                  String rn = retType.getName();
+                  if ("java.lang.String".equals(rn)) return "{ return \"\"; }";
+                  if ("java.util.List".equals(rn)) return "{ return java.util.Collections.emptyList(); }";
+                  if ("java.util.Set".equals(rn)) return "{ return java.util.Collections.emptySet(); }";
+                  if ("java.util.Map".equals(rn)) return "{ return java.util.Collections.emptyMap(); }";
+                  return "{ return null; }";
+              }
+
+              static String makeSuperCall(CtClass sup) throws Exception {
+                  if (sup == null || "java.lang.Object".equals(sup.getName())) return "super();";
+                  if ("java.lang.Enum".equals(sup.getName())) return "super(\"\", 0);";
+                  CtConstructor[] cs = sup.getDeclaredConstructors();
+                  CtConstructor chosen = null;
+                  for (CtConstructor c : cs) {
+                      if (Modifier.isPrivate(c.getModifiers())) continue;
+                      if (c.getParameterTypes().length == 0) return "super();";
+                      if (chosen == null || c.getParameterTypes().length < chosen.getParameterTypes().length) {
+                          chosen = c;
+                      }
+                  }
+                  if (chosen == null) return "super();";
+                  CtClass[] pts = chosen.getParameterTypes();
+                  StringBuilder sb = new StringBuilder("super(");
+                  for (int i = 0; i < pts.length; i++) {
+                      if (i > 0) sb.append(", ");
+                      sb.append(defaultArg(pts[i]));
+                  }
+                  sb.append(");");
+                  return sb.toString();
+              }
+
+              static boolean hasMethod(CtClass c, String name, CtClass[] pts) {
+                  try { c.getDeclaredMethod(name, pts); return true; } catch (NotFoundException e) { return false; }
+              }
+
+              static boolean hasConstructor(CtClass c, CtClass[] pts) {
+                  try { c.getDeclaredConstructor(pts); return true; } catch (NotFoundException e) { return false; }
+              }
+
+              static boolean hasField(CtClass c, String name) {
+                  try { c.getDeclaredField(name); return true; } catch (NotFoundException e) { return false; }
+              }
+
+              public static void main(String[] args) throws Exception {
+                  String androidJar = args[0];
+                  String mergedDir = args[1];
+
+                  Set<String> present = new HashSet<String>();
+                  try (ZipFile zf = new ZipFile(androidJar)) {
+                      Enumeration<? extends ZipEntry> en = zf.entries();
+                      while (en.hasMoreElements()) {
+                          String n = en.nextElement().getName();
+                          if (n.endsWith(".class")) {
+                              present.add(n.substring(0, n.length() - 6).replace('/', '.'));
+                          }
+                      }
+                  }
+
+                  Path root = Paths.get(mergedDir);
+                  List<Path> mergedClasses = new ArrayList<Path>();
+                  Files.walk(root).filter(p -> p.toString().endsWith(".class")).forEach(p -> {
+                      mergedClasses.add(p);
+                      String rel = root.relativize(p).toString().replace('\\', '/');
+                      present.add(rel.substring(0, rel.length() - 6).replace('/', '.'));
+                  });
+
+                  Set<String> rawRefs = new HashSet<String>();
+                  Map<String, Set<String>> refMethods = new HashMap<String, Set<String>>();
+                  Map<String, Set<String>> refFields = new HashMap<String, Set<String>>();
+
+                  for (Path p : mergedClasses) {
+                      try (DataInputStream dis = new DataInputStream(new BufferedInputStream(Files.newInputStream(p)))) {
+                          ClassFile cf = new ClassFile(dis);
+                          ConstPool cp = cf.getConstPool();
+                          int sz = cp.getSize();
+                          for (int i = 1; i < sz; i++) {
+                              int tag = cp.getTag(i);
+                              if (tag == ConstPool.CONST_Long || tag == ConstPool.CONST_Double) {
+                                  i++;
+                                  continue;
+                              }
+                              if (tag == ConstPool.CONST_Class) {
+                                  String cn = normalizeClassName(cp.getClassInfo(i));
+                                  if (cn != null) rawRefs.add(cn);
+                              } else if (tag == ConstPool.CONST_Utf8) {
+                                  scanDesc(cp.getUtf8Info(i), rawRefs);
+                              } else if (tag == ConstPool.CONST_Methodref || tag == ConstPool.CONST_InterfaceMethodref) {
+                                  String ow = normalizeClassName(tag == ConstPool.CONST_Methodref ? cp.getMethodrefClassName(i) : cp.getInterfaceMethodrefClassName(i));
+                                  String mn = tag == ConstPool.CONST_Methodref ? cp.getMethodrefName(i) : cp.getInterfaceMethodrefName(i);
+                                  String md = tag == ConstPool.CONST_Methodref ? cp.getMethodrefType(i) : cp.getInterfaceMethodrefType(i);
+                                  if (ow != null && isStubbable(ow) && !present.contains(ow)) {
+                                      rawRefs.add(ow);
+                                      refMethods.computeIfAbsent(ow, k -> new HashSet<String>()).add(mn + "|" + md);
+                                      scanDesc(md, rawRefs);
+                                  }
+                              } else if (tag == ConstPool.CONST_Fieldref) {
+                                  String ow = normalizeClassName(cp.getFieldrefClassName(i));
+                                  String fn = cp.getFieldrefName(i);
+                                  String fd = cp.getFieldrefType(i);
+                                  if (ow != null && isStubbable(ow) && !present.contains(ow)) {
+                                      rawRefs.add(ow);
+                                      refFields.computeIfAbsent(ow, k -> new HashSet<String>()).add(fn + "|" + fd);
+                                      scanDesc(fd, rawRefs);
+                                  }
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+
+                  ClassPool jdkPool = new ClassPool(true);
+                  ArrayDeque<String> queue = new ArrayDeque<String>();
+                  Set<String> stubSet = new LinkedHashSet<String>();
+                  for (String r : rawRefs) {
+                      if (isStubbable(r) && !present.contains(r) && stubSet.add(r)) {
+                          queue.add(r);
+                      }
+                  }
+
+                  Map<String, CtClass> jdkMap = new LinkedHashMap<String, CtClass>();
+                  while (!queue.isEmpty()) {
+                      String cn = queue.poll();
+                      CtClass jc = jdkPool.getOrNull(cn);
+                      if (jc == null) continue;
+                      jdkMap.put(cn, jc);
+                      ClassFile jcf = jc.getClassFile2();
+                      String sup = jcf.getSuperclass();
+                      if (sup != null && isStubbable(sup) && !present.contains(sup) && stubSet.add(sup)) {
+                          queue.add(sup);
+                      }
+                      for (String ifc : jcf.getInterfaces()) {
+                          if (ifc != null && isStubbable(ifc) && !present.contains(ifc) && stubSet.add(ifc)) {
+                              queue.add(ifc);
+                          }
+                      }
+                  }
+
+                  ClassPool stubPool = new ClassPool(false);
+                  stubPool.insertClassPath(androidJar);
+                  stubPool.insertClassPath(mergedDir);
+
+                  Map<String, CtClass> stubs = new LinkedHashMap<String, CtClass>();
+                  for (Map.Entry<String, CtClass> e : jdkMap.entrySet()) {
+                      String cn = e.getKey();
+                      CtClass jc = e.getValue();
+                      CtClass st;
+                      if (jc.isAnnotation()) {
+                          st = stubPool.makeAnnotation(cn);
+                      } else if (jc.isInterface()) {
+                          st = stubPool.makeInterface(cn);
+                      } else {
+                          st = stubPool.makeClass(cn);
+                          st.setModifiers(Modifier.PUBLIC);
+                      }
+                      stubs.put(cn, st);
+                  }
+
+                  for (Map.Entry<String, CtClass> e : stubs.entrySet()) {
+                      String cn = e.getKey();
+                      CtClass st = e.getValue();
+                      CtClass jc = jdkMap.get(cn);
+                      ClassFile jcf = jc.getClassFile2();
+                      if (!jc.isInterface() && !jc.isAnnotation()) {
+                          String sup = jcf.getSuperclass();
+                          if (sup != null && !"java.lang.Object".equals(sup)) {
+                              try { st.setSuperclass(stubPool.get(sup)); } catch (Throwable ignored) {}
+                          }
+                      }
+                      if (!jc.isAnnotation()) {
+                          List<CtClass> ifcs = new ArrayList<CtClass>();
+                          for (String ifc : jcf.getInterfaces()) {
+                              try { ifcs.add(stubPool.get(ifc)); } catch (Throwable ignored) {}
+                          }
+                          if (!ifcs.isEmpty()) {
+                              st.setInterfaces(ifcs.toArray(new CtClass[0]));
+                          }
+                      }
+                  }
+
+                  for (Map.Entry<String, CtClass> e : stubs.entrySet()) {
+                      CtClass st = e.getValue();
+                      if (st.isInterface() || st.isAnnotation()) continue;
+                      try {
+                          if (!hasConstructor(st, new CtClass[0])) {
+                              String sc = makeSuperCall(st.getSuperclass());
+                              st.addConstructor(CtNewConstructor.make(new CtClass[0], null, "{ " + sc + " }", st));
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+
+                  for (Map.Entry<String, Set<String>> e : refMethods.entrySet()) {
+                      String cn = e.getKey();
+                      CtClass st = stubs.get(cn);
+                      CtClass jc = jdkMap.get(cn);
+                      if (st == null || jc == null || st.isAnnotation()) continue;
+                      for (String sig : e.getValue()) {
+                          int bar = sig.indexOf('|');
+                          String mn = sig.substring(0, bar);
+                          String md = sig.substring(bar + 1);
+                          if ("<clinit>".equals(mn)) continue;
+                          try {
+                              CtClass[] pts = Descriptor.getParameterTypes(md, stubPool);
+                              if ("<init>".equals(mn)) {
+                                  if (!st.isInterface() && !hasConstructor(st, pts)) {
+                                      String sc = makeSuperCall(st.getSuperclass());
+                                      st.addConstructor(CtNewConstructor.make(pts, null, "{ " + sc + " }", st));
+                                  }
+                              } else {
+                                  if (hasMethod(st, mn, pts)) continue;
+                                  CtClass rt = Descriptor.getReturnType(md, stubPool);
+                                  boolean isStatic = false;
+                                  try {
+                                      CtMethod jm = jc.getMethod(mn, md);
+                                      isStatic = Modifier.isStatic(jm.getModifiers());
+                                  } catch (NotFoundException ignored) {}
+                                  CtMethod nm = new CtMethod(rt, mn, pts, st);
+                                  if (st.isInterface() && !isStatic) {
+                                      nm.setModifiers(Modifier.PUBLIC | Modifier.ABSTRACT);
+                                  } else {
+                                      nm.setModifiers(Modifier.PUBLIC | (isStatic ? Modifier.STATIC : 0));
+                                      if ("java.beans.Introspector".equals(cn) && "decapitalize".equals(mn) && pts.length == 1) {
+                                          nm.setBody("{ if ($1 == null || $1.length() == 0) return $1; if ($1.length() > 1 && Character.isUpperCase($1.charAt(1)) && Character.isUpperCase($1.charAt(0))) return $1; char[] c = $1.toCharArray(); c[0] = Character.toLowerCase(c[0]); return new String(c); }");
+                                      } else {
+                                          nm.setBody(defaultReturnBody(rt));
+                                      }
+                                  }
+                                  st.addMethod(nm);
+                              }
+                          } catch (Throwable ignored) {}
+                      }
+                  }
+
+                  for (Map.Entry<String, Set<String>> e : refFields.entrySet()) {
+                      String cn = e.getKey();
+                      CtClass st = stubs.get(cn);
+                      CtClass jc = jdkMap.get(cn);
+                      if (st == null || jc == null || st.isAnnotation()) continue;
+                      for (String sig : e.getValue()) {
+                          int bar = sig.indexOf('|');
+                          String fn = sig.substring(0, bar);
+                          String fd = sig.substring(bar + 1);
+                          if (hasField(st, fn)) continue;
+                          try {
+                              CtClass ft = Descriptor.toCtClass(fd, stubPool);
+                              boolean isStatic = st.isInterface();
+                              try {
+                                  CtField jf = jc.getField(fn);
+                                  isStatic = Modifier.isStatic(jf.getModifiers());
+                              } catch (NotFoundException ignored) {}
+                              CtField nf = new CtField(ft, fn, st);
+                              nf.setModifiers(Modifier.PUBLIC | (isStatic ? Modifier.STATIC : 0));
+                              st.addField(nf);
+                          } catch (Throwable ignored) {}
+                      }
+                  }
+
+                  int written = 0;
+                  for (CtClass st : stubs.values()) {
+                      try {
+                          st.writeFile(mergedDir);
+                          written++;
+                      } catch (Throwable ignored) {}
+                  }
+                  System.out.println("GENERATED ANDROID DESKTOP STUBS: " + written);
+              }
+          }
+          EOF
+
           D8_JAR=$(find "$ANDROID_HOME/build-tools" -name "d8.jar" | sort -V | tail -n 1)
           ANDROID_JAR=$(find "$ANDROID_HOME/platforms" -name "android.jar" | sort -V | tail -n 1)
+
+          javac -cp work/javassist.jar work/PatchCli.java work/StubGen.java
+          java -cp work:work/javassist.jar PatchCli
+          java -cp work:work/javassist.jar StubGen "$ANDROID_JAR" work/merged
+
+          (cd work/merged && zip -qr ../all_classes.jar .)
           java -Xmx6g -cp "$D8_JAR" com.android.tools.r8.D8 \
             --release \
             --min-api 26 \
